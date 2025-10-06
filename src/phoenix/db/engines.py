@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+import os
 from enum import Enum
 from sqlite3 import Connection
 from typing import Any, Optional
@@ -164,17 +165,50 @@ def aio_postgresql_engine(
     log_migrations: bool = True,
 ) -> AsyncEngine:
     from phoenix.config import (
+        get_env_postgres_auth_mode,
         get_env_postgres_iam_token_lifetime,
         get_env_postgres_use_iam_auth,
     )
 
+    azure_mode = get_env_postgres_auth_mode() == "azure"
     use_iam_auth = get_env_postgres_use_iam_auth()
 
-    asyncpg_url, asyncpg_args = get_pg_config(url, "asyncpg", enforce_ssl=use_iam_auth)
+    asyncpg_url, asyncpg_args = get_pg_config(
+        url, "asyncpg", enforce_ssl=(use_iam_auth or azure_mode)
+    )
 
     iam_config: Optional[dict[str, Any]] = None
     token_lifetime: int = 0
-    if use_iam_auth:
+    if azure_mode:
+        from phoenix.db import pg_token as pg_token_mod
+
+        async def _azure_async_creator() -> Any:
+            import asyncpg  # type: ignore
+
+            user = asyncpg_url.username or asyncpg_url.query.get("user")
+            password = pg_token_mod.get_token_value()
+
+            connect_kwargs: dict[str, Any] = {}
+            if ssl := asyncpg_args.get("ssl"):
+                connect_kwargs["ssl"] = ssl
+
+            return await asyncpg.connect(
+                host=asyncpg_url.host,
+                port=asyncpg_url.port,
+                database=asyncpg_url.database,
+                user=user,
+                password=password,
+                **connect_kwargs,
+            )
+
+        engine = create_async_engine(
+            url=asyncpg_url,
+            async_creator=_azure_async_creator,
+            echo=log_to_stdout,
+            json_serializer=_dumps,
+            pool_pre_ping=True,
+        )
+    elif use_iam_auth:
         iam_config = _extract_iam_config_from_url(url)
         token_lifetime = get_env_postgres_iam_token_lifetime()
 
@@ -221,9 +255,35 @@ def aio_postgresql_engine(
     if not migrate:
         return engine
 
-    psycopg_url, psycopg_args = get_pg_config(url, "psycopg", enforce_ssl=use_iam_auth)
+    psycopg_url, psycopg_args = get_pg_config(
+        url, "psycopg", enforce_ssl=(use_iam_auth or azure_mode)
+    )
 
-    if use_iam_auth:
+    if azure_mode:
+        from phoenix.db import pg_token as pg_token_mod
+
+        def _azure_sync_creator() -> Any:
+            import psycopg  # type: ignore
+
+            user = psycopg_url.username or psycopg_url.query.get("user")
+            password = pg_token_mod.get_token_value()
+
+            return psycopg.connect(
+                host=psycopg_url.host,
+                port=psycopg_url.port,
+                dbname=str(psycopg_url.database or ""),
+                user=str(user or ""),
+                password=str(password or ""),
+                **psycopg_args,
+            )
+
+        sync_engine = sqlalchemy.create_engine(
+            url=psycopg_url,
+            creator=_azure_sync_creator,
+            echo=log_migrations,
+            json_serializer=_dumps,
+        )
+    elif use_iam_auth:
         assert iam_config is not None
 
         def iam_sync_creator() -> Any:
